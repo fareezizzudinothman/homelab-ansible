@@ -9,14 +9,35 @@ on:
     branches:
       - main
 
+  workflow_dispatch:
+
 permissions:
   contents: read
 
+concurrency:
+  group: ansible-cd
+  cancel-in-progress: false
+
+env:
+  CONTROLLER_HOST: 100.86.177.32
+  CONTROLLER_USER: ubuntu
+  REPO_PATH: /opt/ansible-homelab
+
 jobs:
   deploy:
-    name: Deploy to Ansible Controller
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    name: Deploy Ansible Infrastructure
+    if: >-
+      ${{
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main'
+        )
+      }}
+
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     environment: homelab-production
 
@@ -40,139 +61,74 @@ jobs:
 
       - name: Verify SSH Connection
         run: |
-          ssh-keyscan -H 100.101.241.93 >> ~/.ssh/known_hosts
+          ssh-keyscan -H "$CONTROLLER_HOST" >> ~/.ssh/known_hosts
 
           ssh -i ~/.ssh/id_ed25519 \
             -o StrictHostKeyChecking=yes \
-            fareezio@100.101.241.93 \
+            "$CONTROLLER_USER@$CONTROLLER_HOST" \
             "hostname"
 
       - name: Deploy Ansible Automation
         run: |
           ssh -i ~/.ssh/id_ed25519 \
             -o StrictHostKeyChecking=yes \
-            fareezio@100.101.241.93 \
+            "$CONTROLLER_USER@$CONTROLLER_HOST" \
             'bash -se' <<'REMOTE'
 
           set -euo pipefail
 
-          REPO_URL="https://github.com/fareezizzudinothman/homelab-ansible.git"
-          REPO_PATH="/opt/homelab-ansible"
+          REPO_PATH="/opt/ansible-homelab"
+          REPO_URL="https://github.com/fareezizzudinothman/ansible-homelab.git"
 
-          # Prepare repository directory
-          sudo install -d -o fareezio -g fareezio "$REPO_PATH"
+          echo "=== Update Repository ==="
 
-          # Clone repository if not exists
           if [ ! -d "$REPO_PATH/.git" ]; then
-
-              if [ -n "$(find "$REPO_PATH" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
-                  echo "ERROR: Repository directory is not empty."
-                  exit 1
-              fi
-
-              echo "Cloning Ansible repository..."
-              git clone "$REPO_URL" "$REPO_PATH"
-
-          else
-
-              echo "Pulling latest Ansible repository..."
-              git -C "$REPO_PATH" pull --ff-only origin main
-
+              echo "ERROR: Repository not found."
+              exit 1
           fi
 
-          # Install Ansible Core if not installed
-          echo "Checking Ansible installation..."
+          git -C "$REPO_PATH" pull --ff-only origin main
+
+          cd "$REPO_PATH"
+
+          echo "=== Check Ansible ==="
 
           if ! command -v ansible-playbook >/dev/null 2>&1; then
               echo "Installing Ansible Core..."
 
-              sudo apt-get update
-              sudo apt-get install -y ansible-core
+              sudo -n apt-get update
+              sudo -n apt-get install -y ansible-core
           fi
 
-          ansible-playbook --version
+          ansible --version
 
-          # Execute Ansible Controller playbook
-          echo "Starting Ansible Controller deployment..."
+          echo "=== Install Galaxy Roles ==="
 
-          cd "$REPO_PATH"
+          ansible-galaxy role install \
+              -r requirements/roles.yml
 
-          ansible-playbook \
-              -i localhost, \
-              -c local \
-              playbooks/playbook-ansible.yaml
+          echo "=== Install Galaxy Collections ==="
 
-          echo "Ansible Controller deployment completed."
+          ansible-galaxy collection install \
+              -r requirements/collections.yml
 
-          # Test Webserver connectivity
-          echo "Checking Webserver connectivity..."
+          echo "=== Verify Galaxy Dependencies ==="
 
-          ansible webserver -i inventory.ini -m ping
+          ansible-galaxy role list
+          ansible-galaxy collection list
 
-          # Execute Webserver playbook
-          echo "Starting Webserver deployment..."
+          echo "=== Validate Playbooks ==="
 
-          ansible-playbook \
-              -i inventory.ini \
-              playbooks/playbook-webserver-docker.yaml \
-              --limit webserver \
-              --become
+          find playbooks -type f \( -name '*.yaml' -o -name '*.yml' \) \
+              -print0 | while IFS= read -r -d '' file; do
+                  echo "Validating: $file"
+                  ansible-playbook -i inventory.ini "$file" --syntax-check
+              done
 
-          echo "Webserver deployment completed successfully."
+          echo "=== Check Webserver Connectivity ==="
 
-          # Install Ansible Galaxy Collection
-          echo "Installing PostgreSQL Ansible Galaxy Collection..."
+          ansible webserver -m ping
 
-          ansible-galaxy collection install community.postgresql --upgrade
-          
-          # Test postgres connectivity
-          echo "Checking postgres connectivity..."
+          echo "=== Ansible CI/CD Preparation Completed ==="
 
-          ansible postgres -i inventory.ini -m ping
-
-          # Execute postgres playbook
-          echo "Starting postgres deployment..."
-
-          ansible-playbook \
-              -i inventory.ini \
-              playbooks/playbook-postgres-setup.yaml \
-              --limit postgres \
-              --become
-
-          echo "postgres deployment completed successfully."
-
-          # Install Ansible Galaxy Collection
-          echo "Installing community.docker Ansible galaxy community..."
-
-          ansible-galaxy collection install community.docker
-
-          echo "verify community.docker Ansible galaxy community..."
-          ansible-galaxy collection list | grep community.docker
-
-          # Execute webserver-Cloudflared playbook
-          echo "Starting nginx container deployment..."
-
-          ansible-playbook \
-              -i inventory.ini \
-              playbooks/playbook-webserver-container-cloudflared.yaml \
-              --limit webserver \
-              --become
-
-          # Execute webserver-belanja playbook
-          echo "Starting belanja apps deployment..."
-
-          ansible-playbook \
-              -i inventory.ini \
-              playbooks/playbook-webserver-container-belanja.yaml \
-              --limit webserver \
-              --become
-          # Execute webserver-nginx playbook
-          echo "Starting nginx container deployment..."
-
-          ansible-playbook \
-              -i inventory.ini \
-              playbooks/playbook-webserver-container-nginx.yaml \
-              --limit webserver \
-              --become
-              
           REMOTE

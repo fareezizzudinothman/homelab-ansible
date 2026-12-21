@@ -9,12 +9,14 @@ on:
     branches:
       - main
 
+  workflow_dispatch:
+
 permissions:
   contents: read
 
 jobs:
   validate:
-    name: Validate Ansible Playbook
+    name: Validate Ansible Infrastructure
     runs-on: ubuntu-latest
 
     steps:
@@ -34,16 +36,22 @@ jobs:
       - name: Check Ansible version
         run: ansible --version
 
-      - name: Install Ansible Galaxy Collections
+      - name: Install Galaxy Roles
         run: |
-          ansible-galaxy collection install community.postgresql
-          ansible-galaxy collection install community.docker
+          ansible-galaxy role install \
+            -r requirements/roles.yml
+
+      - name: Install Galaxy Collections
+        run: |
+          ansible-galaxy collection install \
+            -r requirements/collections.yml
 
       - name: Validate Playbook Syntax
         run: |
-          ansible-playbook playbooks/playbook-ansible.yaml --syntax-check
-          ansible-playbook playbooks/playbook-webserver-docker.yaml --syntax-check
-          ansible-playbook playbooks/playbook-postgres-setup.yaml  --syntax-check
-          ansible-playbook playbooks/playbook-webserver-container-cloudflared.yaml  --syntax-check
-          ansible-playbook playbooks/playbook-webserver-container-belanja.yaml --syntax-check
-          ansible-playbook playbooks/playbook-webserver-container-nginx.yaml  --syntax-check
+          if [ -d playbooks ]; then
+            find playbooks -type f \( -name '*.yaml' -o -name '*.yml' \) \
+              -print0 | while IFS= read -r -d '' file; do
+                echo "Validating: $file"
+                ansible-playbook -i inventory.ini "$file" --syntax-check
+              done
+          fi
